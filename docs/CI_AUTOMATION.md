@@ -140,5 +140,18 @@ the `gh-cfb-*` pg_cron jobs (above). Hand runs from the Actions tab still go.
 
 - `python -m cfbpred.ci_state gc --keep 10` deletes chunks no manifest or archive
   references.
+- `python -m cfbpred.ci_state rollback <set> <stamp>` makes an earlier manifest
+  (`manifests/<set>/<stamp>.json`) the set's latest again, after checking every
+  chunk it needs still exists. Run `gc` only after a bad save has been rolled back,
+  or the good manifest's chunks can be deleted.
+- State is never saved after a failed restore. The finish step runs only when
+  setup succeeded, and `save` refuses a set whose restore started but did not
+  finish (`.ci_state/<set>.restoring`) or that lacks its `required` files. On
+  2026-12-12 a CDN 403 page cut a `core` restore short. The old `if: always()`
+  finish then saved the partial tree (3,188 of 62,862 files, no
+  `logs/api_calls.csv`) and an empty `daily` set, and every scores, pregame and
+  nightly run failed until 2026-12-15, when both sets were rolled back to
+  `core/20261211T234143Z` and `daily/20261211T142318Z`. Storage 403s served as
+  HTML now count as transient and are retried.
 - The pregame lead (120 min) and per-slot timeout (300 min) are set in
   `cfb-pregame.yml`; the Mac defaults (30/60) are unchanged.

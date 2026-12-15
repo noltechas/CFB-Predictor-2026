@@ -23,9 +23,16 @@ runs:
       run: |
         sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
         df -h / | tail -1
+    # The image has no zsh. `apt-get update` exits 100 when any third-party repo on
+    # the image breaks (2026-12-15: packages.microsoft.com 403 "no longer signed"),
+    # though Ubuntu's own indexes still update, so its error is not fatal here; the
+    # install that follows fails the step if zsh really cannot be had.
     - name: zsh (the pipeline scripts are zsh)
       shell: bash
-      run: command -v zsh >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq zsh)
+      run: |
+        command -v zsh >/dev/null && exit 0
+        sudo apt-get update -qq || echo "::warning::apt-get update reported errors; installing zsh from the indexes that did update"
+        sudo apt-get install -y -qq zsh
     - uses: actions/setup-python@v5
       with:
         python-version: "3.11"

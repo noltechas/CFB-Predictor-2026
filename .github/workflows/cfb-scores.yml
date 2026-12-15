@@ -45,7 +45,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/cfb-setup
+      - id: setup
+        uses: ./.github/actions/cfb-setup
         with:
           state-sets: core
           cache-key: cfb-core
@@ -59,8 +60,11 @@ jobs:
       - name: Run
         working-directory: ${{ env.CFB_HOME }}
         run: ./refresh_scores.sh
+      # save even when the run failed (partial progress, CFBD call log), but never
+      # after a failed restore: that tree is incomplete and saving it replaces the
+      # good state (2026-12-12: every job then failed for four days)
       - uses: ./.github/actions/cfb-finish
-        if: always()
+        if: always() && steps.setup.outcome == 'success'
         with:
           state-sets: core schedule
           cache-key: cfb-core

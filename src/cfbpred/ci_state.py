@@ -69,6 +69,13 @@ def _http():
     return _session
 
 
+def _edge_block(r) -> bool:
+    """A 403 HTML page comes from the CDN in front of Storage, not from Storage (which
+    answers in JSON): transient, so retry it. One of these on 2026-12-12 aborted a
+    restore halfway, and the half-restored tree was then saved as the state."""
+    return r.status_code == 403 and "text/html" in r.headers.get("Content-Type", "")
+
+
 def _request(method, path, **kw):
     s = _http()
     for attempt in range(9):
@@ -79,7 +86,7 @@ def _request(method, path, **kw):
                 raise
             time.sleep(min(60, 2 ** attempt))
             continue
-        if r.status_code in (429, 500, 502, 503, 504) and attempt < 8:
+        if (r.status_code in (429, 500, 502, 503, 504) or _edge_block(r)) and attempt < 8:
             time.sleep(min(60, 2 ** attempt) + random.random())
             continue
         return r
@@ -227,6 +234,24 @@ def _write_local(name, man):
     (LOCAL / f"{name}.json").write_text(json.dumps(man))
 
 
+def _restoring_marker(name) -> Path:
+    """Present from the start of a restore until it completes: the tree under the
+    set's roots is then a partial mirror and must never be saved."""
+    return LOCAL / f"{name}.restoring"
+
+
+def check_saveable(name: str, spec: dict) -> None:
+    """Refuse to save a set whose local copy is not a complete state: a restore of it
+    that started and did not finish, or required files missing. Saving either would
+    replace the good state in Storage with a broken one that every later restore
+    rejects (the 2026-12-12 outage)."""
+    if _restoring_marker(name).exists():
+        raise SystemExit(f"[ci_state] refusing to save {name}: its restore did not complete")
+    missing = [r for r in spec.get("required", []) if not (ROOT / r).exists()]
+    if missing:
+        raise SystemExit(f"[ci_state] refusing to save {name}: required files missing: {missing}")
+
+
 def scan(name: str, spec: dict, prev: dict) -> dict:
     files, links = {}, {}
     todo = []
@@ -273,6 +298,7 @@ def scan(name: str, spec: dict, prev: dict) -> dict:
 def save(name: str) -> dict:
     ensure_bucket()
     spec = load_spec()[name]
+    check_saveable(name, spec)
     t0 = time.time()
     prev_local = _local_manifest(name)
     try:
@@ -282,6 +308,9 @@ def save(name: str) -> dict:
     known = {c for e in remote["files"].values() for c in e["chunks"]}
     known |= {c for e in prev_local["files"].values() for c in e["chunks"]}
     man = scan(name, spec, prev_local if prev_local["files"] else remote)
+    if remote["files"] and not man["files"]:
+        raise SystemExit(f"[ci_state] refusing to save {name}: nothing on disk under its roots, "
+                         f"but the stored state has {len(remote['files'])} files")
     # chunk -> one (path, index) that holds it
     need = {}
     for rel, e in man["files"].items():
@@ -339,6 +368,8 @@ def restore(name: str, force_local: bool = False) -> dict:
     t0 = time.time()
     man = json.loads(_get(f"manifests/{name}/latest.json"))
     prev = _local_manifest(name)
+    LOCAL.mkdir(exist_ok=True)
+    _restoring_marker(name).touch()          # removed only when the mirror is complete
     roots = man.get("roots") or resolve_roots(spec)
     # run directories under a prune parent that the saved state no longer references
     pruned = 0
@@ -436,6 +467,7 @@ def restore(name: str, force_local: bool = False) -> dict:
     if missing:
         raise SystemExit(f"[ci_state] {name}: required files missing after restore: {missing}")
     _write_local(name, man)
+    _restoring_marker(name).unlink()
     total = sum(e["size"] for e in man["files"].values())
     if pruned:
         print(f"[ci_state] pruned {pruned} stale run directories", flush=True)
@@ -509,10 +541,29 @@ def gc(keep: int):
     print(f"[ci_state] gc: {len(live)} live chunks, deleted {len(dead)}")
 
 
+def rollback(name: str, stamp: str) -> None:
+    """Make an earlier manifest the set's latest again (after a bad save). Its chunks
+    must still exist: `gc` keeps only the newest `--keep` manifests' chunks."""
+    body = _get(f"manifests/{name}/{stamp}.json")
+    man = json.loads(body)
+    chunks = {c for e in man["files"].values() for c in e["chunks"]}
+    with ThreadPoolExecutor(WORKERS) as ex:
+        gone = [c for c, ok in zip(chunks, ex.map(lambda c: _exists(f"chunks/{c}"), chunks)) if not ok]
+    if gone:
+        raise SystemExit(f"[ci_state] cannot roll {name} back to {stamp}: {len(gone)} chunks are gone")
+    man["rolled_back_at"] = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    body = json.dumps(man).encode()
+    _put(f"manifests/{name}/{man['rolled_back_at']}.json", body, "application/json", upsert=True)
+    _put(f"manifests/{name}/latest.json", body, "application/json", upsert=True)
+    print(f"[ci_state] {name}: latest is now {stamp} (saved {man.get('saved_at')} by {man.get('host')}): "
+          f"{len(man['files'])} files, {len(chunks)} chunks all present")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["save", "restore", "status", "gc", "archive"])
-    ap.add_argument("sets", nargs="*", help="set names; for archive: NAME PATH [PATH ...]")
+    ap.add_argument("cmd", choices=["save", "restore", "status", "gc", "archive", "rollback"])
+    ap.add_argument("sets", nargs="*", help="set names; for archive: NAME PATH [PATH ...]; "
+                                            "for rollback: SET STAMP")
     ap.add_argument("--keep", type=int, default=10)
     ap.add_argument("--force-local", action="store_true")
     a = ap.parse_args(argv)
@@ -520,6 +571,12 @@ def main(argv=None):
         return gc(a.keep)
     if a.cmd == "archive":
         return archive(a.sets[0], [p for p in a.sets[1:] if Path(p).exists()])
+    if a.cmd == "rollback":
+        return rollback(*a.sets)
+    if a.cmd == "save":                      # all or nothing: never save half of a job's sets
+        spec = load_spec()
+        for s in a.sets:
+            check_saveable(s, spec[s])
     for s in a.sets:
         if a.cmd == "restore":
             restore(s, a.force_local)

@@ -42,7 +42,9 @@ jobs:
       group: cfb-pipeline
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # a normal run takes minutes; a cold start (no usable Actions cache) restores all
+    # of core from Storage, ~35k requests, and took 42+ min before being cut off
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - id: setup

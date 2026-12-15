@@ -30,7 +30,9 @@ import json
 import os
 import random
 import sys
+import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +45,10 @@ LOCAL = ROOT / ".ci_state"
 BUCKET = "cfb-state"
 CHUNK = 45 * 1024 * 1024
 WORKERS = int(os.environ.get("CI_STATE_WORKERS", "4"))   # Storage 429s past ~8 concurrent writes
+# Restores are reads. A cold core restore is ~35k requests, at ~3 per second per worker:
+# 4 workers took 48 min, past the scores job's timeout (2026-12-15).
+READ_WORKERS = int(os.environ.get("CI_STATE_READ_WORKERS", "8"))
+RETRIES = Counter()                       # status (or exception) -> retries, for the logs
 
 
 def _env():
@@ -61,7 +67,8 @@ def _http():
     global _session
     if _session is None:
         _session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=WORKERS, pool_maxsize=WORKERS * 2)
+        adapter = requests.adapters.HTTPAdapter(pool_connections=max(WORKERS, READ_WORKERS),
+                                                pool_maxsize=max(WORKERS, READ_WORKERS) * 2)
         _session.mount("https://", adapter)
         url, key = _env()
         _session.headers.update({"apikey": key, "Authorization": f"Bearer {key}"})
@@ -81,12 +88,14 @@ def _request(method, path, **kw):
     for attempt in range(9):
         try:
             r = s.request(method, f"{s.base}/{path}", timeout=300, **kw)
-        except requests.RequestException:
+        except requests.RequestException as e:
             if attempt == 8:
                 raise
+            RETRIES[type(e).__name__] += 1
             time.sleep(min(60, 2 ** attempt))
             continue
         if (r.status_code in (429, 500, 502, 503, 504) or _edge_block(r)) and attempt < 8:
+            RETRIES[r.status_code] += 1
             time.sleep(min(60, 2 ** attempt) + random.random())
             continue
         return r
@@ -424,6 +433,7 @@ def restore(name: str, force_local: bool = False) -> dict:
             linked += 1
         else:
             fetch.append(rel)            # duplicates among these are linked after download
+    done, lock, t_down = [0], threading.Lock(), time.time()
     def down(rel):
         e = man["files"][rel]
         dst = ROOT / rel
@@ -437,12 +447,18 @@ def restore(name: str, force_local: bool = False) -> dict:
         if dst.exists() or dst.is_symlink():
             dst.unlink()
         tmp.rename(dst)
+        with lock:
+            done[0] += 1
+            if done[0] % 2500 == 0:
+                rate = done[0] / (time.time() - t_down)
+                print(f"[ci_state] {name}: downloaded {done[0]}/{len(uniq)} files, {rate:.0f}/s, "
+                      f"~{(len(uniq) - done[0]) / rate / 60:.0f} min left, retries {dict(RETRIES)}", flush=True)
         return e["size"]
     first = {}
     for rel in fetch:                       # identical files: download once, link the rest
         first.setdefault(tuple(man["files"][rel]["chunks"]), []).append(rel)
     uniq = [v[0] for v in first.values()]
-    with ThreadPoolExecutor(WORKERS) as ex:
+    with ThreadPoolExecutor(READ_WORKERS) as ex:
         got = sum(ex.map(down, uniq))
     for rels in first.values():
         for rel in rels[1:]:
@@ -473,7 +489,8 @@ def restore(name: str, force_local: bool = False) -> dict:
         print(f"[ci_state] pruned {pruned} stale run directories", flush=True)
     print(f"[ci_state] restored {name} (saved {man.get('saved_at')} by {man.get('host')}): "
           f"{len(man['files'])} files ({total/1e9:.2f} GB); downloaded {len(uniq)} "
-          f"({got/1e6:.0f} MB), linked {linked}, removed {removed}, in {time.time()-t0:.0f}s", flush=True)
+          f"({got/1e6:.0f} MB), linked {linked}, removed {removed}, in {time.time()-t0:.0f}s"
+          + (f", retries {dict(RETRIES)}" if RETRIES else ""), flush=True)
     return man
 
 

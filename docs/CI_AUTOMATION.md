@@ -153,5 +153,12 @@ the `gh-cfb-*` pg_cron jobs (above). Hand runs from the Actions tab still go.
   nightly run failed until 2026-12-15, when both sets were rolled back to
   `core/20261211T234143Z` and `daily/20261211T142318Z`. Storage 403s served as
   HTML now count as transient and are retried.
+- A cold start (no usable Actions cache) restores all of `core` from Storage:
+  ~35k requests, at about 3 per second per worker. Restores use
+  `CI_STATE_READ_WORKERS` (default 8) and saves use `CI_STATE_WORKERS` (default 4).
+  At 4 read workers a cold scores run did not finish within 45 min, so the scores
+  job allows 90; at 8 the first cold restore (2026-12-16) downloaded 31.5k files
+  in 24 min with no retries. Restore logs progress every 2,500 files, plus a
+  tally of retried responses.
 - The pregame lead (120 min) and per-slot timeout (300 min) are set in
   `cfb-pregame.yml`; the Mac defaults (30/60) are unchanged.

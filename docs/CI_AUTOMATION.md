@@ -160,5 +160,10 @@ the `gh-cfb-*` pg_cron jobs (above). Hand runs from the Actions tab still go.
   job allows 90; at 8 the first cold restore (2026-12-16) downloaded 31.5k files
   in 24 min with no retries. Restore logs progress every 2,500 files, plus a
   tally of retried responses.
+- After a rollback, a pregame refresh before the next nightly can fail its
+  rankings step with "Ranking scalar result counts disagree with the global
+  cutoff" for teams that played since the restored snapshot (15 teams on
+  2026-12-16). Predictions still publish; the next nightly rebuilds the snapshot
+  and rankings publish again.
 - The pregame lead (120 min) and per-slot timeout (300 min) are set in
   `cfb-pregame.yml`; the Mac defaults (30/60) are unchanged.

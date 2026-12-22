@@ -167,3 +167,11 @@ the `gh-cfb-*` pg_cron jobs (above). Hand runs from the Actions tab still go.
   and rankings publish again.
 - The pregame lead (120 min) and per-slot timeout (300 min) are set in
   `cfb-pregame.yml`; the Mac defaults (30/60) are unchanged.
+- A release replaces the whole season, so its games must match the live ones. A
+  game cancelled without a makeup date drops off the schedule and cannot be
+  scored; it keeps its old row and version, listed as `off_schedule_games_kept`,
+  if `public.games` has no result for it (2026: 401874036, Northeastern State at
+  West Florida). Any other difference still refuses to publish.
+- The nightly labels rankings with one week for the whole bowl season (15 in
+  2026). The release replay counts calendar weeks, so its later weeks are not
+  published: the app would stay on them while the nightly updated week 15.

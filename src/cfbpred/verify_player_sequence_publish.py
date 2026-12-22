@@ -21,6 +21,10 @@ REGISTRY = MODELS / "player_sequence_production"
 
 def verify(registry: Path = REGISTRY, all_season: bool = False) -> dict:
     active = json.loads((registry / "active.json").read_text())
+    # Cancelled games that left the schedule keep the row, and version, they had.
+    kept = set()
+    if all_season:
+        kept = set(json.loads((registry / "latest_promotion.json").read_text()).get("off_schedule_games_kept", []))
     local_games = pd.read_parquet(PQ / "game_predictions.parquet").set_index("game_id")
     local_pmfs = pd.read_parquet(PQ / "game_pmfs.parquet").set_index("game_id")
     with psycopg.connect(dsn()) as connection, connection.cursor() as cursor:
@@ -49,7 +53,8 @@ def verify(registry: Path = REGISTRY, all_season: bool = False) -> dict:
     score_mismatches = 0
     published_versions = set()
     for game_id, model_version, wp, margin, total, home, away in predictions:
-        published_versions.add(model_version)
+        if int(game_id) not in kept:
+            published_versions.add(model_version)
         local = local_games.loc[int(game_id)]
         prediction_error = max(prediction_error, abs(float(wp) - float(local.home_win_prob)),
                                abs(float(margin) - float(local.pred_margin)),
@@ -73,6 +78,7 @@ def verify(registry: Path = REGISTRY, all_season: bool = False) -> dict:
         "published_season_games" if all_season else "published_future_games": len(prediction_ids),
         "prediction_and_pmf_game_ids_match": True,
         "published_model_versions": sorted(published_versions),
+        "off_schedule_games_kept": sorted(kept),
         "scoreline_mismatches": score_mismatches,
         "max_prediction_readback_error": prediction_error,
         "max_pmf_readback_error": pmf_error,

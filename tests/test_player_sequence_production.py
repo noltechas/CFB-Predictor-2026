@@ -109,6 +109,71 @@ def test_full_season_promotion_replaces_started_and_future(tmp_path, monkeypatch
     assert set(pd.read_parquet(tmp_path / "game_pmfs.parquet").game_id) == {1, 2, 90}
 
 
+def _full_season(tmp_path, monkeypatch, live, scheduled, scored):
+    monkeypatch.setattr(production, "PQ", tmp_path)
+    registry = tmp_path / "registry"
+    version = registry / production.VERSION
+    version.mkdir(parents=True)
+    (version / "bundle.json").write_text(json.dumps(
+        {"architecture": "player_sequence_v1", "variant": "context", "members": []}))
+    (registry / "active.json").write_text(json.dumps({
+        "version": production.VERSION, "scope": "production_pregame",
+        "bundle": str(version / "bundle.json"), "bundle_sha256": sha(version / "bundle.json")}))
+
+    def rows(ids, margin, tag):
+        return pd.DataFrame({"game_id": ids, "season": 2026, "home_win_prob": .5, "pred_margin": margin,
+                             "pred_total": 45., "pred_home_pts": 24, "pred_away_pts": 21, "split": "test",
+                             "model_version": tag})
+    pmf = lambda ids: pd.DataFrame({"game_id": ids, "season": 2026, "margin_pmf": [[1.]] * len(ids),
+                                    "total_pmf": [[1.]] * len(ids)})
+    rows(live, -7., "prior").to_parquet(tmp_path / "game_predictions.parquet", index=False)
+    pmf(live).to_parquet(tmp_path / "game_pmfs.parquet", index=False)
+    pd.DataFrame({"game_id": scheduled, "start_date": "2026-09-01T00:00:00Z"}).to_parquet(
+        tmp_path / "schedule.parquet", index=False)
+    forecasts = tmp_path / "season.parquet"
+    rows(scored, 4., production.VERSION).merge(pmf(scored).drop(columns="season"), on="game_id").to_parquet(
+        forecasts, index=False)
+    forecasts.with_suffix(".json").write_text(json.dumps({
+        "cutoff": "2026-09-06T00:00:00+00:00", "coverage": "full_season", "version": production.VERSION}))
+    return forecasts, registry
+
+
+def test_a_cancelled_game_off_the_schedule_keeps_its_row(tmp_path, monkeypatch):
+    forecasts, registry = _full_season(tmp_path, monkeypatch, live=[1, 2, 3], scheduled=[1, 2], scored=[1, 2])
+    report = production.promote_local(forecasts, registry, include_started=True)
+    games = pd.read_parquet(tmp_path / "game_predictions.parquet").set_index("game_id")
+    assert report["off_schedule_games_kept"] == [3]
+    assert games.loc[3, "model_version"] == "prior" and games.loc[3, "pred_margin"] == -7
+    assert games.loc[[1, 2], "model_version"].eq(production.VERSION).all()
+    assert set(pd.read_parquet(tmp_path / "game_pmfs.parquet").game_id) == {1, 2, 3}
+
+
+@pytest.mark.parametrize("live,scheduled,scored", [
+    ([1, 2, 3], [1, 2, 3], [1, 2]),                      # still scheduled, yet not scored
+    ([1, 2], [1, 2, 3], [1, 2, 3]),                      # scored, but never published
+    (list(range(1, 9)), [1, 2], [1, 2]),                 # a truncated schedule, not cancellations
+])
+def test_full_season_coverage_gaps_still_refuse(tmp_path, monkeypatch, live, scheduled, scored):
+    forecasts, registry = _full_season(tmp_path, monkeypatch, live, scheduled, scored)
+    before = sha(tmp_path / "game_predictions.parquet")
+    with pytest.raises(ValueError, match="coverage differs"):
+        production.promote_local(forecasts, registry, include_started=True)
+    assert sha(tmp_path / "game_predictions.parquet") == before
+
+
+def test_a_kept_game_must_never_have_been_played():
+    from cfbpred.publish_future_predictions import off_schedule_games
+
+    class Cursor:
+        def __init__(self, unplayed): self.unplayed = unplayed
+        def execute(self, sql, params): self.asked = params[0]
+        def fetchall(self): return [(g,) for g in self.asked if g in self.unplayed]
+    assert off_schedule_games(Cursor({3}), {"off_schedule_games_kept": [3]}) == [3]
+    assert off_schedule_games(Cursor(set()), {}) == []
+    with pytest.raises(ValueError, match=r"\[4\]"):
+        off_schedule_games(Cursor({3}), {"off_schedule_games_kept": [3, 4]})
+
+
 def test_position_source_must_match_the_checkpoint():
     # stores and checkpoints from before the field exist are the recruiting-only source
     assert production.check_position_source({}, {}) == "scouting"

@@ -38,7 +38,8 @@ FULL_CONTEXT_VARIANTS = ("full_context", "full_context_rosterhead", "full_contex
                          "full_context_v2_nu", "full_context_v5a_nu", "full_context_v5b_nu", "full_context_v5_nu",
                          "full_context_fcs100_nu",
                          *(v + "_fcs" + nu for v in ("full_context_v5a", "full_context_v5b", "full_context_v5")
-                           for nu in ("", "_nu")))
+                           for nu in ("", "_nu")),
+                         "full_context_v5a_fcs_gauss")
 SUPPORTED = {
     ("player_sequence_v1", "context"),
     (ARCHITECTURE, VARIANT),

@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from cfbpred.architecture_research_net import make as make_tabm
+from cfbpred.architecture_research_net import make as make_tabm, use_gaussian_heads
 from cfbpred.player_sequence_net import RichPlayerEncoder,safe_lookup
 from cfbpred.player_sequence_inputs import ROLE_COLS
 
@@ -139,8 +139,17 @@ for _v in ("full_context_v5a", "full_context_v5b", "full_context_v5"):
         SCALAR_EXTRAS_BY_VARIANT[_name] = SCALAR_EXTRAS_BY_VARIANT[_v] + (NO_UPPER if _nu else ())
         FCS_SHARE_BY_VARIANT[_name] = 1.0
         NU_VARIANTS.add(_name)
-HEAD_VARIANTS |= NU_VARIANTS
-POOL_AVAILABLE_VARIANTS |= NU_VARIANTS
+# <variant>_gauss: the same inputs and body with centre-and-spread outputs, fitted on the short annealed
+# schedule below (gauss512 in docs/ACCURACY_ARMS_PREREGISTERED_2026-12-21.md; live from v11)
+GAUSS_VARIANTS = {"full_context_v5a_fcs_gauss"}
+for _name in GAUSS_VARIANTS:
+    SCALAR_EXTRAS_BY_VARIANT[_name] = SCALAR_EXTRAS_BY_VARIANT[_name[:-len("_gauss")]]
+    FCS_SHARE_BY_VARIANT[_name] = FCS_SHARE_BY_VARIANT[_name[:-len("_gauss")]]
+# one-cycle rate over exactly `epochs`, so the budget cannot be changed on its own. Variants not
+# listed keep the constant rate at batch 2048
+SCHEDULE_BY_VARIANT = {_name: dict(batch=512, max_lr=2e-3, epochs=10) for _name in GAUSS_VARIANTS}
+HEAD_VARIANTS |= NU_VARIANTS | GAUSS_VARIANTS
+POOL_AVAILABLE_VARIANTS |= NU_VARIANTS | GAUSS_VARIANTS
 # Training games are weighted 0.5 ** ((latest training season - season) / half_life), rescaled to
 # mean 1. Seasons are not exchangeable: FBS scoring fell from ~57-58 points (2014-20) to ~52 (2025)
 # and the gap between conference tiers keeps widening, while embeddings are static over 2001-2025.
@@ -158,4 +167,5 @@ def make(data,variant="full_history"):
     if variant in HEAD_VARIANTS:model.pre.attach_roster_head(ROSTER_HEAD_WEIGHT)
     if variant in POOL_AVAILABLE_VARIANTS:model.pre.encoder.pool_available=True
     if variant in FAMILY_GATE_VARIANTS:model.pre.core.enable_family_gates(data["scalar_cols"])
+    if variant in GAUSS_VARIANTS:use_gaussian_heads(model)
     return model

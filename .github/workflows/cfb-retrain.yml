@@ -21,6 +21,9 @@ on:
       seeds:
         description: "Outer seeds"
         default: "0 1 2 3 4"
+      variant:
+        description: "Model variant to train; empty = the live one"
+        default: ""
 concurrency:
   group: cfb-pipeline
   cancel-in-progress: false
@@ -51,8 +54,8 @@ jobs:
         run: |
           set -a; source .env; set +a      # API and database credentials, as refresh_week.sh loads them
           case "${{ inputs.mode }}" in
-            stage)             python -m cfbpred.ci_retrain run --version "${{ inputs.version }}" --seeds ${{ inputs.seeds }} ;;
-            stage-and-promote) python -m cfbpred.ci_retrain run --version "${{ inputs.version }}" --seeds ${{ inputs.seeds }} --promote ;;
+            stage)             python -m cfbpred.ci_retrain run --version "${{ inputs.version }}" --seeds ${{ inputs.seeds }} ${{ inputs.variant && format('--variant {0}', inputs.variant) || '' }} ;;
+            stage-and-promote) python -m cfbpred.ci_retrain run --version "${{ inputs.version }}" --seeds ${{ inputs.seeds }} ${{ inputs.variant && format('--variant {0}', inputs.variant) || '' }} --promote ;;
             promote-staged)    python -m cfbpred.ci_retrain promote --version "${{ inputs.version }}" ;;
           esac
       - uses: ./.github/actions/cfb-finish

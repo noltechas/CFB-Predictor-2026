@@ -74,3 +74,17 @@ goes to the 2026 confirmation against base, under the rule above.
 owner approves them, the one candidate is the 50/50 blend `gauss512` + `gbm_ratings`, unchanged. It would be
 scored once on the same completed 2026 games and accepted if its margin error is lower than `gauss512` alone
 and its log loss is not worse. It is not computed on 2026 before that approval.
+
+## 2026 confirmation (run 50957805523, recorded 2026-12-22 03:47 UTC): ACCEPTED
+
+Completed 2026 games, trained through 2025, three seeds averaged.
+
+| | games | base margin | gauss512 margin | paired | base total | gauss512 total | log loss | line margin |
+|---|---|---|---|---|---|---|---|---|
+| FBS vs FBS | 784 | 11.911 | 11.784 | -0.127 ± 0.056 | 12.448 | 12.422 | .5304 / .5278 | 11.590 |
+| FBS vs FCS | 127 | 13.183 | 12.442 | -0.741 ± 0.295 | 11.616 | 11.490 | .1181 / .1134 | 12.327 |
+
+Both conditions hold. The FBS gap to the line falls from +0.321 to +0.194. Live only after the owner's OK.
+
+The ratings diagnostic that this workflow always prints is much weaker in 2026: from week 5 on, the gap
+between our ratings and the base network carries weight +0.115 ± 0.082 (2021-2025: +0.441 ± 0.049).

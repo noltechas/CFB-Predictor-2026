@@ -26,7 +26,7 @@ The grading job also measures whether our own point-in-time ratings (a ridge on 
 anything the network missed. That is a diagnostic: they are not a model input here.
 Closing lines are read only to grade.
 
-## A second kind of model (added 2026-12-22 01:35 UTC, before any football result beyond the one-epoch smoke test)
+## A second kind of model (added 2026-12-22 01:17 UTC, before any football result beyond the one-epoch smoke test)
 
 On basketball's 2023-24 fold a 50/50 average of the network and gradient-boosted trees beat either alone.
 The same is tested here on the forecasts of the 2021-2025 run: `gbm`, `gbm_recent` (half-life 6 seasons)

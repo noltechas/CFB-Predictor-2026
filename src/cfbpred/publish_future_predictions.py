@@ -40,6 +40,20 @@ def current_production_run(cursor):
     return runs[0][0]
 
 
+def off_schedule_games(cursor, promotion: dict) -> list[int]:
+    """Games the new model could not score because they left the schedule. Their published
+    rows stay as they are, but only if they were never played: a real result means the
+    schedule lost a game it should have."""
+    kept = [int(g) for g in promotion.get("off_schedule_games_kept", [])]
+    if kept:
+        cursor.execute("""select game_id from public.games where game_id=any(%s) and start_date<now()
+                          and coalesce(home_points,0)=0 and coalesce(away_points,0)=0""", (kept,))
+        played = set(kept) - {int(r[0]) for r in cursor.fetchall()}
+        if played:
+            raise ValueError(f"Games missing from the new forecast were not cancelled: {sorted(played)}")
+    return kept
+
+
 def main(all_season: bool = False):
     gp = pd.read_parquet(PQ / "game_predictions.parquet")
     pf = pd.read_parquet(PQ / "game_pmfs.parquet")
@@ -59,8 +73,9 @@ def main(all_season: bool = False):
                        where p.run_id=m.run_id and p.model_version is null""")
         cur.execute("alter table public.game_predictions alter column model_version set not null")
         if all_season:
-            gp = gp[gp.season.eq(CURRENT_SEASON)]
-            pf = pf[pf.season.eq(CURRENT_SEASON)]
+            kept = off_schedule_games(cur, promotion)
+            gp = gp[gp.season.eq(CURRENT_SEASON) & ~gp.game_id.isin(kept)]
+            pf = pf[pf.season.eq(CURRENT_SEASON) & ~pf.game_id.isin(kept)]
             cur.execute("select game_id from public.games where season=%s", (CURRENT_SEASON,))
             season_games = {r[0] for r in cur.fetchall()}
             if not set(gp.game_id).issubset(season_games):

@@ -1,8 +1,9 @@
 import json
 
+import pandas as pd
 import pytest
 
-from scripts.publish_full_context_release import _assessment_gate, _documents, _runtime_source
+from scripts.publish_full_context_release import _assessment_gate, _documents, _live_week, _runtime_source
 
 
 def _doc(path, week, version="player-full-context-tabm16-v4"):
@@ -17,6 +18,23 @@ def test_documents_are_discovered_without_hardcoded_week_count(tmp_path):
     _doc(tmp_path / "2026-week-7.json", 7)
     _doc(tmp_path / "2026-week-0.json", 0)
     assert [d["ranking_week"] for d in _documents(tmp_path, 2026, "player-full-context-tabm16-v4")] == [0, 7]
+
+
+def test_bowl_weeks_past_the_live_label_are_not_published(tmp_path):
+    version = "player-full-context-tabm16-v4"
+    for week in (0, 14, 15, 16):
+        _doc(tmp_path / f"2026-week-{week}.json", week)
+    # every bowl carries one provider week, with games still to come
+    pd.DataFrame({
+        "game_id": [1, 2, 3, 4], "season": 2026, "week_c": [14, 15, 21, 21],
+        "kick": ["2026-12-05T18:00Z", "2026-12-12T18:00Z", "2026-12-19T18:00Z", "2099-01-01T18:00Z"],
+        "home_division": "fbs", "away_division": "fbs",
+        "home_points": [20., 21., 22., None], "away_points": [10., 11., 12., None],
+    }).to_parquet(tmp_path / "snapshot_schedule.parquet")
+    (tmp_path / "source.json").write_text(json.dumps({"inputs": str(tmp_path)}))
+    week = _live_week(tmp_path, 2026)
+    assert week == 15
+    assert [d["ranking_week"] for d in _documents(tmp_path, 2026, version, through_week=week)] == [0, 14, 15]
 
 
 def test_assessment_gate_requires_explicit_acceptance(tmp_path):

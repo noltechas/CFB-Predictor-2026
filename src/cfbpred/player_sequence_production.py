@@ -411,6 +411,9 @@ def audit_snapshot(inputs: Path, players: Path, sequences: Path, forecasts: Path
     return report
 
 
+MAX_OFF_SCHEDULE = 5   # more than this looks like a truncated schedule, not cancelled games
+
+
 def promote_local(forecasts: Path, registry: Path = REGISTRY,
                   include_started: bool = False) -> dict:
     """Replace every still-upcoming local pregame row, preserving kicked games."""
@@ -425,11 +428,17 @@ def promote_local(forecasts: Path, registry: Path = REGISTRY,
     kickoff = pd.to_datetime(schedule.start_date, format="mixed", utc=True)
     replacements = {int(k): int(v) for k, v in meta.get("retired_game_replacements", {}).items()}
     retired_ids = set(replacements) if include_started else set()
+    off_schedule = set()
     if include_started:
         if meta.get("coverage") != "full_season":
             raise ValueError("Started games may be replaced only by an audited full-season forecast")
         prior_season = set(map(int, old_games.loc[old_games.season.eq(CURRENT_SEASON), "game_id"]))
-        if (prior_season - retired_ids != candidate_ids
+        # A game called off without a makeup date leaves the schedule, so a new model cannot
+        # score it. Its old row is kept as it was; the publisher confirms it was never played.
+        off_schedule = prior_season - retired_ids - candidate_ids
+        if (candidate_ids - prior_season
+                or off_schedule & set(schedule.game_id)
+                or len(off_schedule) > MAX_OFF_SCHEDULE
                 or retired_ids & set(schedule.game_id)
                 or not set(replacements.values()).issubset(candidate_ids)):
             raise ValueError("Full-season promotion coverage differs from existing production")
@@ -477,6 +486,7 @@ def promote_local(forecasts: Path, registry: Path = REGISTRY,
         "rollback_archive": str(archive.resolve()), "source_forecast_sha256": sha(forecasts),
         "external_publish_complete": False,
         "retired_game_replacements": replacements if include_started else {},
+        "off_schedule_games_kept": sorted(off_schedule),
     }
     save_json(archive / "promotion.json", report)
     _atomic_json(registry / "latest_promotion.json", report)

@@ -15,6 +15,7 @@ from cfbpred.load_supabase import dsn
 from cfbpred.player_sequence_production import REGISTRY, active_bundle, promote_local
 from cfbpred.pregame_experiments import save_json, sha
 from cfbpred.publish_future_predictions import main as publish_predictions
+from cfbpred.ranking_snapshot import completed_week
 from cfbpred.rankings import publish as publish_rankings
 from cfbpred.verify_player_sequence_publish import verify
 
@@ -31,12 +32,26 @@ def _assessment_gate(release: Path, explicit: Path | None = None) -> dict:
     raise ValueError("Missing accepted assessment manifest; refusing publication")
 
 
-def _documents(directory: Path, season: int, active_version: str) -> list[dict]:
+def _live_week(release: Path, season: int) -> int:
+    """The week label the scheduled publisher gives the newest rankings."""
+    inputs = Path(json.loads((release / "source.json").read_text())["inputs"])
+    games = pd.read_parquet(inputs / "snapshot_schedule.parquet")
+    games["kick"] = pd.to_datetime(games.kick, utc=True)
+    return completed_week(games, season, pd.Timestamp.now(tz="UTC"))
+
+
+def _documents(directory: Path, season: int, active_version: str, through_week: int | None = None) -> list[dict]:
+    """The replay counts calendar weeks through the bowls; the scheduled publisher keeps one
+    label for all of them. A later replayed week would stay the newest in the app while the
+    nightly updates the one below it, so it is left out."""
     docs = []
     for path in directory.glob(f"{season}-week-*.json"):
         doc = json.loads(path.read_text())
         if doc.get("model_version") != active_version or not doc.get("diagnostics", {}).get("strict_global_player_cutoff"):
             raise ValueError(f"Ranking release gate failed: {path}")
+        if through_week is not None and int(doc["ranking_week"]) > through_week:
+            print(f"Not publishing week {doc['ranking_week']}: the live label is week {through_week}", flush=True)
+            continue
         docs.append(doc)
     docs.sort(key=lambda d: int(d["ranking_week"]))
     if not docs or len({d["ranking_week"] for d in docs}) != len(docs):
@@ -98,7 +113,8 @@ def main(*, release_path: Path | None = None, documents_dir: Path | None = None,
         forecasts = release / f"season_{season}_predictions.parquet"
         if not audit["passed"] or not parity["passed"] or sha(forecasts) != audit["forecast_sha256"]:
             raise ValueError("Release audit/parity gates failed")
-        documents = _documents(documents_dir or (release / "rankings"), season, active["version"])
+        documents = _documents(documents_dir or (release / "rankings"), season, active["version"],
+                               through_week=_live_week(release, season))
         shutil.copy2(REGISTRY / "active.json", archive / "active.json")
         shutil.copy2(REGISTRY / "refreshes/latest.json", archive / "refresh_latest.json")
         shutil.copytree(PQ / "rankings", archive / "rankings")

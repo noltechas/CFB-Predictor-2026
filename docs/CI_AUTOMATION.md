@@ -83,7 +83,7 @@ runs the unchanged shell script, and saves state back:
   absolute symlinks are preserved. Restore is an exact mirror, fails if a
   `required` file is missing, and refuses to run outside CI.
   - `static` — inputs that do not change in season (pbp corpus, reviewed
-    availability sources, active v10 bundle and its stores).
+    availability sources, active bundle, v10 (rollback) and their stores).
   - `core` — CFBD tables, published predictions/PMFs, the availability, plays
     and player-context archives, `logs/api_calls.csv`, dispatcher state.
   - `daily` — the run named by `refreshes/latest.json` and

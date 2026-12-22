@@ -196,6 +196,18 @@ def table(years, seeds, arms):
             allm = [np.load(OUT / f"{a}_{y}_s{s}.npz") for a in arms for s in seeds]
             rows.append(g.assign(arm="all_arms", member="ens", **readout(
                 np.mean([m["pm"] for m in allm], 0), np.mean([m["pt"] for m in allm], 0))))
+            for name in TABLES:
+                if not (OUT / f"table_{name}_{y}.npz").exists():
+                    continue
+                r = np.load(OUT / f"table_{name}_{y}.npz")
+                for a in [x for x in ("base", "gauss", "gauss512", "anneal512") if x in arms]:
+                    mem = [np.load(OUT / f"{a}_{y}_s{s}.npz") for s in seeds]
+                    pm, pt = np.mean([m["pm"] for m in mem], 0), np.mean([m["pt"] for m in mem], 0)
+                    o = readout(pm, pt)
+                    pm, pt = moved(pm, (r["m"] - o["mm"]) / 2), moved(pt, (r["t"] - o["mt"]) / 2)
+                    rows.append(g.assign(arm=f"{a}+{name}", member="ens", **readout(pm, pt)))
+                o = readout(moved(pm, r["m"] - readout(pm, pt)["mm"]), pt)
+                rows.append(g.assign(arm=name, member="ens", **{**o, "mm": r["m"], "em": r["m"], "mt": r["t"]}))
     return pd.concat(rows, ignore_index=True)
 
 
@@ -225,43 +237,124 @@ def grade(years, seeds, arms):
             sm = score(single).m.mean() if len(single) else float("nan")
             by = " ".join(f"{y}:{score(c[(c.arm == a) & (c.season == y)]).m.mean():.3f}" for y in years)
             slope = np.polyfit(c[c.arm == a].em, c[c.arm == a].margin, 1)[0]
-            print(f"{a:>10} margin {s.m.mean():.3f} ({diff.m.mean():+.3f} +-{se.m:.3f}) mean-readout {s.m_mean.mean():.3f} "
+            print(f"{a:>22} margin {s.m.mean():.3f} ({diff.m.mean():+.3f} +-{se.m:.3f}) mean-readout {s.m_mean.mean():.3f} "
                   f"rmse {math.sqrt(s.sq.mean()):.3f} | one seed {sm:.3f} | total {s.t.mean():.3f} ({diff.t.mean():+.3f} +-{se.t:.3f}) "
                   f"| logloss {s.ll.mean():.4f} ({diff.ll.mean():+.4f} +-{se.ll:.4f}) | slope {slope:.3f} | {by}")
 
 
 # ---------------------------------------------------------------- diagnostic only
-def ratings(lam=6.0, carry=0.6, hfa_lam=1e-3):
-    """Point-in-time ridge on final scores: each game's expected margin from results of
-    earlier days only. A DIAGNOSTIC of what the network leaves on the table; it is not
-    a model input."""
+def ratings(lam=6.0, carry=0.6):
+    """Point-in-time offence/defence ridge on final scores: each game's expected margin and
+    total from results of earlier days only. A DIAGNOSTIC of what the network leaves on the
+    table; it is not an input of any published model."""
     src = json.loads(source_json().read_text())
     inputs = Path(src["inputs"])
     g = pd.read_parquet(inputs / "game_scalars.parquet", columns=["game_id", "season", "margin", "total", "neutral_site"])
     s = pd.read_parquet(inputs / "snapshot_schedule.parquet")[["game_id", "home_team", "away_team", "kick"]]
-    g = g.merge(s, on="game_id"); g["day"] = pd.to_datetime(g.kick, utc=True).dt.floor("D")
+    g = g.merge(s, on="game_id").reset_index(drop=True); g["day"] = pd.to_datetime(g.kick, utc=True).dt.floor("D")
     teams = pd.Index(sorted(set(g.home_team) | set(g.away_team))); n = len(teams)
-    g["h"], g["a"] = teams.get_indexer(g.home_team), teams.get_indexer(g.away_team)
+    hh, aa = teams.get_indexer(g.home_team), teams.get_indexer(g.away_team)
     site = 1.0 - g.neutral_site.fillna(0).astype(float).to_numpy()
-    out = pd.Series(np.nan, index=g.game_id.to_numpy()); prior = np.zeros(n + 1); prior[n] = 2.5
-    for _, idx in g.groupby("season").indices.items():
-        idx = idx[np.argsort(g.day.to_numpy()[idx], kind="stable")]
-        day, h, a, y = g.day.to_numpy()[idx], g.h.to_numpy()[idx], g.a.to_numpy()[idx], g.margin.to_numpy(float)[idx]
-        A = np.diag(np.r_[np.full(n, lam), 200.0]); b = A @ prior; r = prior.copy()
+    y, t = g.margin.to_numpy(float), g.total.to_numpy(float)
+    ph, pa = (t + y) / 2, (t - y) / 2
+    out = np.full((len(g), 2), np.nan)
+    # unknowns: offence[n], defence[n], league points per team, half the home edge
+    k = 2 * n + 2; prior = np.zeros(k); prior[-2], prior[-1] = 26.0, 1.3
+    reg = np.r_[np.full(2 * n, lam), 100.0, 400.0]
+    for _, idx in sorted(g.groupby("season").indices.items()):
+        idx = idx[np.argsort(g.day.to_numpy()[idx], kind="stable")]; day = g.day.to_numpy()[idx]
+        A = np.diag(reg); b = reg * prior; r = prior.copy()
         for d in np.unique(day):
-            k = np.flatnonzero(day == d)
-            out.loc[g.game_id.to_numpy()[idx[k]]] = r[h[k]] - r[a[k]] + site[idx[k]] * r[n]
-            for i in k[~np.isnan(y[k])]:
-                x = np.zeros(n + 1); x[h[i]], x[a[i]], x[n] = 1, -1, site[idx[i]]
-                nz = np.flatnonzero(x); A[np.ix_(nz, nz)] += np.outer(x[nz], x[nz]); b[nz] += x[nz] * y[i]
+            q = idx[day == d]; h, a = hh[q], aa[q]
+            eh = r[h] - r[n + a] + r[-2] + site[q] * r[-1]; ea = r[a] - r[n + h] + r[-2] - site[q] * r[-1]
+            out[q, 0], out[q, 1] = eh - ea, eh + ea
+            for i in q[~np.isnan(y[q])]:
+                for off, dfn, sgn, pts in ((hh[i], aa[i], 1.0, ph[i]), (aa[i], hh[i], -1.0, pa[i])):
+                    c = np.array([off, n + dfn, 2 * n, 2 * n + 1]); v = np.array([1.0, -1.0, 1.0, sgn * site[i]])
+                    A[np.ix_(c, c)] += np.outer(v, v); b[c] += v * pts
             r = np.linalg.solve(A, b)
-        prior = carry * r; prior[n] = r[n]
-    return out.rename("rating_margin")
+        prior = carry * r; prior[-2], prior[-1] = r[-2], r[-1]
+    return pd.DataFrame(out, columns=["rating_margin", "rating_total"], index=g.game_id.to_numpy())
+
+
+# ---------------------------------------------------------------- a different learner
+TABLES = {
+    "gbm": dict(),                               # trees on the live network's own scalar inputs
+    "gbm_recent": dict(half_life=6.0),
+    "ridge": dict(linear=True),
+    "gbm_ratings": dict(ratings=True),           # diagnostic: the same plus our own ratings
+    "ridge_ratings": dict(linear=True, ratings=True),
+}
+
+
+def table_model(X, cols, y, t, season, trn, te, seed=0, linear=False, half_life=None, **_):
+    """Margin and total from the scalar table, trained on both team orders."""
+    from cfbpred.consistent_net import swap_schema
+    game = [c for c in cols if c in ("rating_margin", "rating_total")]
+    core = [i for i, c in enumerate(cols) if c not in game]
+    perm, sign = swap_schema([cols[i] for i in core])
+    Xs = X.copy(); Xs[:, core] = X[:, core][:, perm] * sign
+    if "rating_margin" in game:
+        Xs[:, cols.index("rating_margin")] *= -1
+    w = np.ones(2 * len(trn))
+    if half_life:
+        w = np.tile(0.5 ** ((season[trn].max() - season[trn]) / half_life), 2)
+    out = {}
+    if linear:
+        both = np.r_[X[trn], Xs[trn]].astype(np.float64)
+        mu, sd = np.nan_to_num(np.nanmean(both, 0)), np.nan_to_num(np.nanstd(both, 0), nan=1.0); sd[sd < 1e-6] = 1
+        f = lambda A: np.clip(np.nan_to_num((A - mu) / sd), -5, 5)
+        A = f(both); G = (A * w[:, None]).T @ A + 300.0 * np.eye(A.shape[1])
+        for name, target, flip in (("m", y, -1.0), ("t", t, 1.0)):
+            v = np.r_[target[trn], flip * target[trn]]; m0 = np.average(v, weights=w)
+            beta = np.linalg.solve(G, (A * w[:, None]).T @ (v - m0))
+            out[name] = 0.5 * ((m0 + f(X[te]) @ beta) + flip * (m0 + f(Xs[te]) @ beta))
+        return out
+    import lightgbm as lgb
+    for name, target, flip in (("m", y, -1.0), ("t", t, 1.0)):
+        ps = []
+        for sd_ in (seed, seed + 1):
+            P = dict(objective="regression", learning_rate=.03, num_leaves=20, min_data_in_leaf=120, feature_fraction=.3,
+                     bagging_fraction=.7, bagging_freq=1, lambda_l2=10.0, verbose=-1, seed=sd_, num_threads=0)
+            m = lgb.train(P, lgb.Dataset(np.r_[X[trn], Xs[trn]], np.r_[target[trn], flip * target[trn]], weight=w), num_boost_round=600)
+            ps.append(0.5 * (m.predict(X[te]) + flip * m.predict(Xs[te])))
+        out[name] = np.mean(ps, 0)
+    return out
+
+
+def run_tables(years):
+    from cfbpred.architecture_experiment import fold_masks
+    from cfbpred.player_context_experiment import load
+    OUT.mkdir(parents=True, exist_ok=True)
+    base, _ = load(source_json(), VARIANT)
+    X, cols = base["G_raw_scalars"].astype(np.float32), list(base["scalar_cols"])
+    R = ratings().reindex(base["G_gid"]).to_numpy(np.float32)
+    y, t = base["G_margin"].numpy().astype(float), base["G_total"].numpy().astype(float)
+    for year in years:
+        _, _, te, refit = fold_masks(base, year, None)
+        trn, idx = np.flatnonzero(refit), np.flatnonzero(te)
+        assert np.array_equal(pd.read_parquet(OUT / f"games_{year}.parquet").game_id.to_numpy(), base["G_gid"][idx])
+        for name, cfg in TABLES.items():
+            t0 = time.monotonic()
+            A, c = (np.concatenate([X, R], 1), cols + ["rating_margin", "rating_total"]) if cfg.get("ratings") else (X, cols)
+            r = table_model(A, c, y, t, base["G_season"].astype(float), trn, idx, **cfg)
+            np.savez_compressed(OUT / f"table_{name}_{year}.npz", **r)
+            print(f"[tables {year}] {name}: margin {np.abs(r['m'] - y[idx]).mean():.3f} total {np.abs(r['t'] - t[idx]).mean():.3f} "
+                  f"({time.monotonic() - t0:.0f}s)", flush=True)
+
+
+def moved(p, delta):
+    """Each PMF row shifted by delta bins (linear between bins, mass kept in the end bins)."""
+    p = np.asarray(p, np.float64); n = p.shape[1]; k = np.floor(delta).astype(int); f = delta - k
+    out = np.zeros_like(p); rows = np.arange(len(p))[:, None]; j = np.arange(n)[None]
+    for step, w in ((k, 1 - f), (k + 1, f)):
+        np.add.at(out, (rows, np.clip(j + step[:, None], 0, n - 1)), p * w[:, None])
+    return out
 
 
 def probe(years, arm="base"):
     f = pd.read_parquet(OUT / "graded.parquet")
-    f = f[(f.arm == arm) & (f.member == "ens") & f.fbs_fbs & f.line_m.notna()].join(ratings(), on="game_id")
+    f = f[(f.arm == arm) & (f.member == "ens") & f.fbs_fbs & f.line_m.notna()].join(ratings()[["rating_margin"]], on="game_id")
     week = f.groupby("season").kick.transform(lambda k: (pd.to_datetime(k, utc=True) - pd.to_datetime(k, utc=True).min()).dt.days // 7)
     print(f"\n== own point-in-time ratings against the {arm} network ({len(f):,} FBS-FBS games)")
     print(f"ratings alone: margin error {(f.rating_margin - f.margin).abs().mean():.3f}; network {(f.mm - f.margin).abs().mean():.3f}; line {(f.line_m - f.margin).abs().mean():.3f}")
@@ -281,7 +374,7 @@ def probe(years, arm="base"):
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(); p.add_argument("mode", choices=["fit", "grade"])
+    p = argparse.ArgumentParser(); p.add_argument("mode", choices=["fit", "tables", "grade"])
     p.add_argument("--year", type=int); p.add_argument("--years", type=int, nargs="+")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2]); p.add_argument("--arms", nargs="+", default=list(ARMS))
     p.add_argument("--epochs", type=int); p.add_argument("--workers", type=int, default=4)
@@ -290,5 +383,7 @@ if __name__ == "__main__":
         raise SystemExit("accuracy_arms runs on GitHub Actions only")
     if a.mode == "fit":
         run_fit(a.year, a.seeds, a.arms, a.epochs, a.workers)
+    elif a.mode == "tables":
+        run_tables(a.years)
     else:
         grade(a.years, a.seeds, a.arms); probe(a.years, a.arms[0])

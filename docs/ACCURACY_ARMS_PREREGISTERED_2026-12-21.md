@@ -25,3 +25,14 @@ Accept if 2026 margin error is lower on FBS-vs-FBS and log loss is not worse.
 The grading job also measures whether our own point-in-time ratings (a ridge on final scores) explain
 anything the network missed. That is a diagnostic: they are not a model input here.
 Closing lines are read only to grade.
+
+## A second kind of model (added 2026-12-22 01:35 UTC, before any football result beyond the one-epoch smoke test)
+
+On basketball's 2023-24 fold a 50/50 average of the network and gradient-boosted trees beat either alone.
+The same is tested here on the forecasts of the 2021-2025 run: `gbm`, `gbm_recent` (half-life 6 seasons)
+and `ridge` on the network's own scalar inputs, each averaged 50/50 (never a fitted weight) with the
+network arm. The selected blend must beat its network arm alone over the five seasons and in at least
+four of them, then goes to the same one-time 2026 confirmation.
+
+`gbm_ratings` and `ridge_ratings` add our own point-in-time ratings (an offence/defence ridge on final
+scores). They are measurements only: using our own ratings as football inputs needs the owner's approval.

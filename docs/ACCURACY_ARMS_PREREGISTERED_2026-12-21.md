@@ -55,3 +55,22 @@ like those, not like the pooled number.
 
 Diagnostic: our own ratings alone miss by 13.199. From week 5 on, the gap between the ratings and the base
 network carries weight +0.44 ± 0.05 in explaining what the network missed; in weeks 1-4 it carries none.
+
+## Tree blend result (run 50955261880) and what goes to 2026 (written 2026-12-22 02:51 UTC, before any 2026 forecast)
+
+Same games. Margin MAE by season; the blends are 50/50 with `gauss512`.
+
+| | pooled | log loss | 2021 | 2022 | 2023 | 2024 | 2025 | seasons better than gauss512 |
+|---|---|---|---|---|---|---|---|---|
+| gauss512 | 12.464 | .5410 | 12.997 | 12.116 | 12.283 | 12.569 | 12.366 | |
+| + gbm | 12.438 | .5390 | 12.928 | 12.171 | 12.314 | 12.522 | 12.267 | 3 of 5 |
+| + ridge | 12.589 | .5473 | 13.098 | 12.357 | 12.406 | 12.705 | 12.389 | 0 of 5 |
+| + gbm_ratings (measurement only) | 12.390 | .5378 | 12.898 | 12.104 | 12.317 | 12.522 | 12.121 | 4 of 5 |
+
+`+ gbm` is the best allowed blend and fails its rule (needed four seasons), so no tree half: `gauss512` alone
+goes to the 2026 confirmation against base, under the rule above.
+
+`gbm_ratings` uses our own point-in-time ratings, which the owner has not approved as football inputs. If the
+owner approves them, the one candidate is the 50/50 blend `gauss512` + `gbm_ratings`, unchanged. It would be
+scored once on the same completed 2026 games and accepted if its margin error is lower than `gauss512` alone
+and its log loss is not worse. It is not computed on 2026 before that approval.

@@ -36,3 +36,22 @@ four of them, then goes to the same one-time 2026 confirmation.
 
 `gbm_ratings` and `ridge_ratings` add our own point-in-time ratings (an offence/defence ridge on final
 scores). They are measurements only: using our own ratings as football inputs needs the owner's approval.
+
+## Selection result (run 50932973745, recorded 2026-12-22 02:34 UTC)
+
+3,944 FBS-vs-FBS lined games, 2021-2025, three seeds averaged; closing line 12.128 margin, 12.542 total.
+
+| arm | margin MAE | against base | total MAE | log loss | 2021 | 2022 | 2023 | 2024 | 2025 |
+|---|---|---|---|---|---|---|---|---|---|
+| base | 12.711 | | 12.806 | .5436 | 13.899 | 12.360 | 12.261 | 12.654 | 12.414 |
+| anneal | 12.756 | +0.045 ± 0.016 | 12.816 | .5445 | 14.124 | 12.337 | 12.287 | 12.666 | 12.404 |
+| anneal512 | 12.676 | -0.035 ± 0.014 | 12.794 | .5420 | 13.855 | 12.350 | 12.282 | 12.567 | 12.359 |
+| gauss | 12.500 | -0.211 ± 0.070 | 12.742 | .5432 | 13.040 | 12.258 | 12.268 | 12.533 | 12.412 |
+| **gauss512** | **12.464** | **-0.247 ± 0.068** | 12.761 | .5410 | 12.997 | 12.116 | 12.283 | 12.569 | 12.366 |
+
+Selected by the rule: `gauss512`. Most of the pooled gain is 2021, the fold with the least training data
+(-0.90); over 2022-2025 the four seasons move -0.24, +0.02, -0.09 and -0.05. Expect the 2026 gain to look
+like those, not like the pooled number.
+
+Diagnostic: our own ratings alone miss by 13.199. From week 5 on, the gap between the ratings and the base
+network carries weight +0.44 ± 0.05 in explaining what the network missed; in weeks 1-4 it carries none.

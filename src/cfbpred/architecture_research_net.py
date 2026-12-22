@@ -18,6 +18,7 @@ from torch import nn
 
 from cfbpred.config import N_MARGIN_BINS, N_TOTAL_BINS
 from cfbpred.consistent_net import ConsistentPregameTower
+from cfbpred.model import MARGIN_CENTRES, TOTAL_CENTRES
 from cfbpred.player_sequence_net import RichPlayerEncoder, safe_lookup
 from cfbpred.raw_net import HIST_D, HIST_FIELDS, TEAM_EMB
 
@@ -94,6 +95,35 @@ class IndependentEnsembleLinear(nn.Module):
 
     def forward(self, x):
         return torch.einsum("bki,koi->bko", x, self.weight) + self.bias
+
+
+class GaussianLogits(nn.Module):
+    """[..., 2] raw outputs -> per-bin logits of a discretised normal times a shared
+    learned shape. The shape keeps key numbers (3, 7, 10); one output moves the whole
+    distribution instead of 115 logits having to agree on where the game sits."""
+
+    def __init__(self, centres, loc, scale):
+        super().__init__()
+        self.register_buffer("centres", centres.clone().float())
+        self.loc, self.scale = float(loc), float(scale)
+        self.shape = nn.Parameter(torch.zeros(len(centres)))
+
+    def forward(self, raw):
+        mu = self.loc + self.scale * raw[..., :1]
+        sd = self.scale * torch.exp(0.5 * torch.tanh(raw[..., 1:]))
+        z = (self.centres - mu) / sd
+        return -0.5 * z * z + 5.0 * self.shape
+
+
+def use_gaussian_heads(model, k=16):
+    """Swap a TabM model's margin, total and roster-only outputs for a centre and a spread."""
+    core = model.pre.core
+    width = core.margin.weight.shape[-1]
+    core.margin = nn.Sequential(IndependentEnsembleLinear(width, 2, k), GaussianLogits(MARGIN_CENTRES, 0.0, 17.0))
+    core.total = nn.Sequential(IndependentEnsembleLinear(width, 2, k), GaussianLogits(TOTAL_CENTRES, 53.0, 16.0))
+    hidden = model.pre.roster_head[0].out_features
+    model.pre.roster_head[-1] = nn.Sequential(nn.Linear(hidden, 2), GaussianLogits(MARGIN_CENTRES, 0.0, 17.0))
+    return model
 
 
 class TabMBody(nn.Module):

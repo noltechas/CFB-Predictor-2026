@@ -1,0 +1,108 @@
+name: accuracy arms
+# Football training experiments. Restores the pipeline state read-only, fits every arm on rolling
+# seasons and prints graded, aggregate results (cfbpred.accuracy_arms). Publishes nothing, saves no
+# pipeline state and uploads no artifact (this repository is public); the forecasts pass between
+# jobs through the Actions cache.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "fit (fit and grade), or tables (tree and linear models on top of an earlier fit run)"
+        default: "fit"
+      from_run:
+        description: "tables: run id whose forecasts to blend with"
+        default: ""
+      years:
+        description: "Held-out seasons, JSON list"
+        default: "[2021, 2022, 2023, 2024, 2025]"
+      seeds:
+        default: "0 1 2"
+      arms:
+        default: "base anneal anneal512 gauss gauss512"
+      epochs:
+        description: "Override every arm's epochs (smoke test only)"
+        default: ""
+env:
+  CFB_HOME: /Users/chasnolte/IdeaProjects/CFB-Predictor-2026
+  TZ: America/Chicago
+  CI_STATE_WORKERS: "8"
+  PYTHONPATH: src
+  OMP_NUM_THREADS: "1"
+permissions:
+  contents: read
+jobs:
+  fit:
+    if: inputs.mode == 'fit'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        year: ${{ fromJSON(inputs.years) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stagger the state restores
+        run: sleep $(( ${{ strategy.job-index }} * 40 ))
+      - uses: ./.github/actions/cfb-setup
+        with:
+          state-sets: static core daily
+          cache-key: cfb-full
+          cfbd-api-key: ${{ secrets.CFBD_API_KEY }}
+          supabase-url: ${{ secrets.SUPABASE_URL }}
+          supabase-publishable-key: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          supabase-db-password: ${{ secrets.SUPABASE_DB_PASSWORD }}
+          supabase-db-host: ${{ secrets.SUPABASE_DB_HOST }}
+          supabase-db-pooler-host: ${{ secrets.SUPABASE_DB_POOLER_HOST }}
+          supabase-service-role-key: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      - name: Fit the arms
+        working-directory: ${{ env.CFB_HOME }}
+        run: |
+          free -g | head -2; nproc
+          python -m cfbpred.accuracy_arms fit --year ${{ matrix.year }} --seeds ${{ inputs.seeds }} \
+            --arms ${{ inputs.arms }} ${{ inputs.epochs && format('--epochs {0}', inputs.epochs) || '' }}
+          free -g | head -2
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CFB_HOME }}/models/experiments/accuracy_arms
+          key: arms-${{ github.run_id }}-${{ matrix.year }}
+  grade:
+    needs: fit
+    if: always() && (inputs.mode == 'tables' || needs.fit.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/cfb-setup
+        with:
+          state-sets: static core daily
+          cache-key: cfb-full
+          cfbd-api-key: ${{ secrets.CFBD_API_KEY }}
+          supabase-url: ${{ secrets.SUPABASE_URL }}
+          supabase-publishable-key: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          supabase-db-password: ${{ secrets.SUPABASE_DB_PASSWORD }}
+          supabase-db-host: ${{ secrets.SUPABASE_DB_HOST }}
+          supabase-db-pooler-host: ${{ secrets.SUPABASE_DB_POOLER_HOST }}
+          supabase-service-role-key: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      - {uses: actions/cache/restore@v4, with: {path: "${{ env.CFB_HOME }}/models/experiments/accuracy_arms", key: "arms-${{ inputs.from_run || github.run_id }}-2021"}}
+      - {uses: actions/cache/restore@v4, with: {path: "${{ env.CFB_HOME }}/models/experiments/accuracy_arms", key: "arms-${{ inputs.from_run || github.run_id }}-2022"}}
+      - {uses: actions/cache/restore@v4, with: {path: "${{ env.CFB_HOME }}/models/experiments/accuracy_arms", key: "arms-${{ inputs.from_run || github.run_id }}-2023"}}
+      - {uses: actions/cache/restore@v4, with: {path: "${{ env.CFB_HOME }}/models/experiments/accuracy_arms", key: "arms-${{ inputs.from_run || github.run_id }}-2024"}}
+      - {uses: actions/cache/restore@v4, with: {path: "${{ env.CFB_HOME }}/models/experiments/accuracy_arms", key: "arms-${{ inputs.from_run || github.run_id }}-2025"}}
+      - {uses: actions/cache/restore@v4, with: {path: "${{ env.CFB_HOME }}/models/experiments/accuracy_arms", key: "arms-${{ inputs.from_run || github.run_id }}-2026"}}
+      - name: Tree and linear models on the scalar inputs
+        if: inputs.mode == 'tables'
+        working-directory: ${{ env.CFB_HOME }}
+        env:
+          YEARS: ${{ join(fromJSON(inputs.years), ' ') }}
+          OMP_NUM_THREADS: "4"
+        run: |
+          pip install -q lightgbm==4.6.0
+          python -m cfbpred.accuracy_arms tables --years $YEARS
+      - name: Grade against closing lines, then the ratings diagnostic
+        working-directory: ${{ env.CFB_HOME }}
+        env:
+          YEARS: ${{ join(fromJSON(inputs.years), ' ') }}
+        run: |
+          set -a; source .env; set +a
+          python -m cfbpred.accuracy_arms grade --years $YEARS --seeds ${{ inputs.seeds }} --arms ${{ inputs.arms }}

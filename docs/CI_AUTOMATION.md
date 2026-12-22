@@ -110,7 +110,7 @@ Training runs on a runner too; nothing needs the laptop. Actions -> **retrain** 
 
 | mode | what happens |
 |---|---|
-| `stage` | builds a store chain from the latest nightly snapshot, fits the active variant for five outer seeds (fixed 14 epochs, the shipped recipe), scores and audits the season, grades the new ensemble against the live one, rebuilds this season's rankings, and saves the staged release to CI state. Nothing public changes. |
+| `stage` | builds a store chain from the latest nightly snapshot, fits the active variant (or the one named in `variant`) for five outer seeds on that variant's fixed budget (`ci_retrain.fit_settings`), scores and audits the season, grades the new ensemble against the live one, rebuilds this season's rankings, and saves the staged release to CI state. Nothing public changes. |
 | `stage-and-promote` | the same, then publishes through `scripts/publish_full_context_release.py` (rollback archive + readback checks), but only if the gates pass. |
 | `promote-staged` | publishes the release an earlier `stage` run left staged. |
 

@@ -1,6 +1,7 @@
 """Chronological experiment trainer; auxiliary labels never enter a forward."""
 from __future__ import annotations
 
+import math
 import time
 import numpy as np
 import torch
@@ -35,7 +36,9 @@ def _ce(logits,targets,w):
 
 
 def fit(model,d,device,train_indices,val_indices,fixed_epochs=None,max_epochs=200,patience=20,
-        micro_batch_size=128,aux_weight=1.,log_path=None,sample_weight=None,fcs_share=.25):
+        micro_batch_size=128,aux_weight=1.,log_path=None,sample_weight=None,fcs_share=.25,schedule=None):
+    """schedule=None: constant rate, batch 2048. schedule=dict(batch, max_lr, epochs): one-cycle rate
+    over exactly those epochs, with gradient clipping."""
     train_indices,val_indices=np.asarray(train_indices),np.asarray(val_indices)
     if (d["G_season"][train_indices]>=2026).any() or not d["G_labeled"][train_indices].all():
         raise ValueError("Invalid training labels")
@@ -49,14 +52,20 @@ def fit(model,d,device,train_indices,val_indices,fixed_epochs=None,max_epochs=20
     truth=d["G_margin"].numpy()[val_indices];wins=(truth>0).astype(float)
     opt=torch.optim.AdamW(model.pre.parameters(),lr=getattr(model.pre,"learning_rate",.002),
                           weight_decay=getattr(model.pre,"weight_decay",.03))
+    batch_size,cycle=2048,None
+    if schedule is not None:
+        if fixed_epochs!=schedule["epochs"]:raise ValueError("An annealed schedule needs its own fixed epoch count")
+        batch_size=schedule["batch"]
+        steps=fixed_epochs*math.ceil((len(fbs)+int(len(fcs)*fcs_share))/batch_size)
+        cycle=torch.optim.lr_scheduler.OneCycleLR(opt,max_lr=schedule["max_lr"],total_steps=steps,pct_start=.15)
     best,best_state,since,best_epoch=1e9,None,0,0
     history=[]
     for ep in range(fixed_epochs if fixed_epochs is not None else max_epochs):
         start_time=time.monotonic();model.train()
         sub=np.random.choice(fcs,int(len(fcs)*fcs_share),replace=False) if len(fcs) else np.empty(0,np.int64)
         perm=np.random.permutation(np.r_[fbs,sub]);aux_sum=0.;game_sum=0.
-        for start in range(0,len(perm),2048):
-            full=perm[start:start+2048];opt.zero_grad()
+        for start in range(0,len(perm),batch_size):
+            full=perm[start:start+batch_size];opt.zero_grad()
             for offset in range(0,len(full),micro_batch_size):
                 ids=full[offset:offset+micro_batch_size];j=torch.tensor(ids)
                 _,pm,pt=model.pregame(game_batch(d,j,device))
@@ -75,7 +84,9 @@ def fit(model,d,device,train_indices,val_indices,fixed_epochs=None,max_epochs=20
                     aux_sum+=float(auxiliary.detach().cpu())*len(ids)
                 game_sum+=float(game_loss.detach().cpu())*len(ids)
                 (loss*(len(ids)/len(full))).backward()
+            if cycle is not None:torch.nn.utils.clip_grad_norm_(model.pre.parameters(),5.)
             opt.step()
+            if cycle is not None:cycle.step()
         record={"epoch":ep+1,"game_loss":game_sum/len(perm),"aux_loss":aux_sum/len(perm)}
         if fixed_epochs is None:
             pm,_=predict(model,d,val_indices,device,min(128,micro_batch_size))

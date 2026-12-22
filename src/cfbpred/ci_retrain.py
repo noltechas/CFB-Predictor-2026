@@ -9,8 +9,8 @@ The shipped recipe, end to end, on the state the nightly already restores:
              does (refresh_player_sequence_production.refresh), into
              models/experiments/ci_retrain/stores/<stamp>. Training reads only seasons
              before CURRENT_SEASON (the checkpoint lineage check enforces it).
-2. fit       one player_context_experiment.run per outer seed of the ACTIVE variant,
-             fixed 14 epochs (the v8-v10 budget), in parallel processes.
+2. fit       one player_context_experiment.run per outer seed of the ACTIVE variant (or
+             --variant), on that variant's fixed budget, in parallel processes.
 3. stage     stage_ensemble -> registry/<version> and staged_full_context.json.
 4. score     score + audit the whole season with the staged bundle; adapter parity
              against the refits' own saved distributions (as every release has).
@@ -49,7 +49,14 @@ ACTIVE = REGISTRY / "active.json"
 STAGED = REGISTRY / "staged_full_context.json"
 GUARD = dict(mae_slack=0.05, ll_slack=0.002, min_games=200,
              cohort="completed FBS-involved games of the forecast season, both models scored on the same store chain")
-FIT = dict(threads=1, micro_batch=64, fixed_epochs=14)
+FIT = dict(threads=1, micro_batch=64)
+CONSTANT_RATE_EPOCHS = 14                         # the v8-v10 budget; annealed variants carry their own
+
+
+def fit_settings(variant: str) -> dict:
+    from cfbpred.player_full_history_net import SCHEDULE_BY_VARIANT
+    schedule = SCHEDULE_BY_VARIANT.get(variant)
+    return dict(FIT, fixed_epochs=schedule["epochs"] if schedule else CONSTANT_RATE_EPOCHS)
 
 
 def log(msg: str) -> None:
@@ -83,14 +90,14 @@ def build_stores() -> Path:
 
 def fit_seeds(source: Path, out: Path, variant: str, seeds: list[int], concurrency: int) -> list[Path]:
     """Each seed in its own process (the fits are single-threaded by design)."""
-    jobs, running, failed = [], {}, []
+    jobs, running, failed, fit = [], {}, [], fit_settings(variant)
     for s in seeds:
         dest = out / f"refit_{CURRENT_SEASON}_{variant}_s{s}"
         if (dest / "report.json").exists():
             continue
         code = ("from pathlib import Path; from cfbpred.player_context_experiment import run; "
                 f"run(Path({str(source)!r}), Path({str(dest)!r}), {variant!r}, year={CURRENT_SEASON}, seed={s}, "
-                f"threads={FIT['threads']}, micro_batch={FIT['micro_batch']}, fixed_epochs={FIT['fixed_epochs']})")
+                f"threads={fit['threads']}, micro_batch={fit['micro_batch']}, fixed_epochs={fit['fixed_epochs']})")
         jobs.append((s, dest, code))
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
     t0 = time.time()
@@ -165,16 +172,19 @@ def adapter_parity(frame: pd.DataFrame, candidates: list[Path]) -> dict:
                 max_errors=dict(pm=err_m, pt=err_t), weights_unchanged=True)
 
 
-def run(version: str, seeds: list[int], concurrency: int, promote: bool) -> int:
+def run(version: str, seeds: list[int], concurrency: int, promote: bool, variant: str | None = None) -> int:
     from cfbpred.player_context_production import stage_ensemble
-    from cfbpred.player_sequence_production import active_bundle, audit_snapshot, score_snapshot
+    from cfbpred.player_sequence_production import FULL_CONTEXT_VARIANTS, active_bundle, audit_snapshot, score_snapshot
     if (REGISTRY / version).exists():
         raise SystemExit(f"{version} already exists in the registry; pick a new version name")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     reports = EXP / "reports" / stamp
     active, _, bundle = active_bundle(ACTIVE)
-    variant = bundle["variant"]
-    log(f"active {active['version']} ({variant}); retraining {len(seeds)} seeds as {version}, season {CURRENT_SEASON}")
+    variant = variant or bundle["variant"]
+    if variant not in FULL_CONTEXT_VARIANTS:
+        raise SystemExit(f"unknown variant {variant!r}")
+    log(f"active {active['version']} ({bundle['variant']}); training {len(seeds)} seeds of {variant} as {version}, "
+        f"season {CURRENT_SEASON}, {fit_settings(variant)}")
 
     stores = build_stores()
     source = stores / "context" / "source.json"
@@ -182,7 +192,7 @@ def run(version: str, seeds: list[int], concurrency: int, promote: bool) -> int:
     candidates = fit_seeds(source, EXP / "production" / stamp, variant, seeds, concurrency)
 
     assessment = dict(accepted=False, arm="ci_retrain", variant=variant, version=version,
-                      previous_version=active["version"], recipe=dict(FIT, seeds=seeds),
+                      previous_version=active["version"], recipe=dict(fit_settings(variant), seeds=seeds),
                       store_chain=str(stores), rule=GUARD, point_readout="interpolated PMF median",
                       production_seeds=len(seeds))
     stage_ensemble(candidates, source, version=version, assessment=assessment)
@@ -255,10 +265,11 @@ def main(argv=None) -> int:
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     ap.add_argument("--concurrency", type=int, default=3)
     ap.add_argument("--promote", action="store_true")
+    ap.add_argument("--variant", help="model variant to train (default: the live one)")
     a = ap.parse_args(argv)
     if a.cmd == "promote":
         return promote_staged(a.version)
-    return run(a.version, a.seeds, a.concurrency, a.promote)
+    return run(a.version, a.seeds, a.concurrency, a.promote, a.variant)
 
 
 if __name__ == "__main__":

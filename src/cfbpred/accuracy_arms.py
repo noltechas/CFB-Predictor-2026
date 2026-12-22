@@ -21,18 +21,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from torch import nn
 
-from cfbpred.architecture_research_net import IndependentEnsembleLinear
-from cfbpred.config import N_MARGIN_BINS, N_TOTAL_BINS
+from cfbpred.architecture_research_net import use_gaussian_heads
 from cfbpred.ensemble import median_readout
-from cfbpred.model import MARGIN_CENTRES, TOTAL_CENTRES, margin_bin, smoothed_targets, total_bin
-from cfbpred.player_sequence_train import _ce, fit, predict
+from cfbpred.model import MARGIN_CENTRES, TOTAL_CENTRES
+from cfbpred.player_sequence_train import fit, predict
 
-VARIANT = "full_context_v5a_fcs"                 # the live v10 network and inputs
+VARIANT = "full_context_v5a_fcs"                 # the v10 network and inputs (live when these ran)
 OUT = Path("models/experiments/accuracy_arms")
-# head: free softmax bins (live) or centre+spread with one learned shape per bin.
-# schedule: live = constant 2e-3 at batch 2048 for 14 epochs (~250 optimiser steps).
+# head: free softmax bins (v10) or centre+spread with one learned shape per bin.
+# schedule: v10 = constant 2e-3 at batch 2048 for 14 epochs (~250 optimiser steps).
 ARMS = {
     "base": dict(head="softmax", batch=2048, epochs=14, max_lr=None),
     "anneal": dict(head="softmax", batch=2048, epochs=14, max_lr=3e-3),
@@ -40,70 +38,6 @@ ARMS = {
     "gauss": dict(head="gaussian", batch=2048, epochs=14, max_lr=None),
     "gauss512": dict(head="gaussian", batch=512, epochs=10, max_lr=2e-3),
 }
-
-
-class GaussianLogits(nn.Module):
-    """[..., 2] raw outputs -> per-bin logits of a discretised normal times a shared
-    learned shape. The shape keeps key numbers (3, 7, 10); one output moves the whole
-    distribution instead of 115 logits having to agree on where the game sits."""
-
-    def __init__(self, centres, loc, scale):
-        super().__init__()
-        self.register_buffer("centres", centres.clone().float())
-        self.loc, self.scale = float(loc), float(scale)
-        self.shape = nn.Parameter(torch.zeros(len(centres)))
-
-    def forward(self, raw):
-        mu = self.loc + self.scale * raw[..., :1]
-        sd = self.scale * torch.exp(0.5 * torch.tanh(raw[..., 1:]))
-        z = (self.centres - mu) / sd
-        return -0.5 * z * z + 5.0 * self.shape
-
-
-def use_gaussian_heads(model, k=16):
-    core = model.pre.core
-    width = core.margin.weight.shape[-1]
-    core.margin = nn.Sequential(IndependentEnsembleLinear(width, 2, k), GaussianLogits(MARGIN_CENTRES, 0.0, 17.0))
-    core.total = nn.Sequential(IndependentEnsembleLinear(width, 2, k), GaussianLogits(TOTAL_CENTRES, 53.0, 16.0))
-    hidden = model.pre.roster_head[0].out_features
-    model.pre.roster_head[-1] = nn.Sequential(nn.Linear(hidden, 2), GaussianLogits(MARGIN_CENTRES, 0.0, 17.0))
-    return model
-
-
-def fit_annealed(model, d, train_indices, epochs, batch, max_lr, micro=64, fcs_share=1.0):
-    """player_sequence_train.fit with a one-cycle rate, a chosen batch and gradient clipping."""
-    from cfbpred.train import game_batch
-    train_indices = np.asarray(train_indices)
-    if (d["G_season"][train_indices] >= 2026).any() or not d["G_labeled"][train_indices].all():
-        raise ValueError("Invalid training labels")
-    fi = d["G_fbs_inv"]
-    fbs, fcs = train_indices[fi[train_indices]], train_indices[~fi[train_indices]]
-    n_fcs = int(len(fcs) * fcs_share)
-    tm = smoothed_targets(margin_bin(d["G_margin"]), N_MARGIN_BINS)
-    tt = smoothed_targets(total_bin(d["G_total"]), N_TOTAL_BINS)
-    params = list(model.pre.parameters())
-    opt = torch.optim.AdamW(params, lr=max_lr, weight_decay=model.pre.weight_decay)
-    steps = epochs * math.ceil((len(fbs) + n_fcs) / batch)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=max_lr, total_steps=steps, pct_start=.15)
-    history = []
-    for ep in range(epochs):
-        t0 = time.monotonic(); model.train(); seen = 0.0
-        sub = np.random.choice(fcs, n_fcs, replace=False) if n_fcs else np.empty(0, np.int64)
-        perm = np.random.permutation(np.r_[fbs, sub])
-        for start in range(0, len(perm), batch):
-            full = perm[start:start + batch]; opt.zero_grad()
-            for off in range(0, len(full), micro):
-                ids = full[off:off + micro]; j = torch.tensor(ids)
-                _, pm, pt = model.pregame(game_batch(d, j, torch.device("cpu")))
-                loss = _ce(pm, tm[j], None) + .5 * _ce(pt, tt[j], None)
-                seen += float(loss.detach()) * len(ids)
-                loss = loss + model.pre.roster_head_weight * _ce(model.pre.roster_margin_logits, tm[j], None)
-                (loss * (len(ids) / len(full))).backward()
-            nn.utils.clip_grad_norm_(params, 5.0)
-            opt.step(); sched.step()
-        history.append(dict(epoch=ep + 1, game_loss=seen / len(perm), seconds=time.monotonic() - t0))
-    return history
-
 
 STATE = {}
 
@@ -122,7 +56,8 @@ def _one(job):
     if a["max_lr"] is None:
         h = fit(model, d, torch.device("cpu"), tr, va, fixed_epochs=epochs, micro_batch_size=64, fcs_share=1.0)
     else:
-        h = fit_annealed(model, d, tr, epochs, a["batch"], a["max_lr"])
+        h = fit(model, d, torch.device("cpu"), tr, va, fixed_epochs=epochs, micro_batch_size=64, fcs_share=1.0,
+                schedule=dict(batch=a["batch"], max_lr=a["max_lr"], epochs=epochs))
     pm, pt = predict(model, d, idx, torch.device("cpu"))
     for p in (pm, pt):
         if not torch.isfinite(p).all() or not torch.allclose(p.sum(-1), torch.ones(len(p)), atol=1e-4):

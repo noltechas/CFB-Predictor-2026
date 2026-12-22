@@ -22,7 +22,7 @@ from cfbpred.ensemble import readouts
 from cfbpred.model import discrete_crps
 from cfbpred.player_experiment import load_inputs
 from cfbpred.player_full_history import FullCareerStore
-from cfbpred.player_full_history_net import CONTEXT_VARIANTS, FCS_SHARE_BY_VARIANT, RECENCY_HALF_LIFE_BY_VARIANT, SCALAR_EXTRAS_BY_VARIANT, make
+from cfbpred.player_full_history_net import CONTEXT_VARIANTS, FCS_SHARE_BY_VARIANT, RECENCY_HALF_LIFE_BY_VARIANT, SCALAR_EXTRAS_BY_VARIANT, SCHEDULE_BY_VARIANT, make
 from cfbpred import train as train_module
 from cfbpred.player_sequence_fast_inputs import FastSequenceStore
 from cfbpred.player_sequence_train import fit,predict,recency_weights
@@ -87,6 +87,10 @@ def run(source,output,variant,year=2025,seed=0,threads=2,micro_batch=64,max_epoc
     if half_life is not None:plan["recency_half_life"]=half_life
     fcs_share=FCS_SHARE_BY_VARIANT.get(variant,.25)
     if variant in FCS_SHARE_BY_VARIANT:plan["fcs_share"]=fcs_share
+    schedule=SCHEDULE_BY_VARIANT.get(variant)
+    if schedule is not None:
+        if plan.get("fixed_epochs")!=schedule["epochs"]:raise ValueError(f"{variant} trains for exactly {schedule['epochs']} epochs")
+        plan["schedule"]=schedule
     plan_path=output/"plan.json"
     if plan_path.exists() and json.loads(plan_path.read_text())!=plan:raise ValueError("Frozen experiment changed")
     save_json(plan_path,plan)
@@ -116,7 +120,7 @@ def run(source,output,variant,year=2025,seed=0,threads=2,micro_batch=64,max_epoc
         fit(model,drefit,torch.device("cpu"),np.flatnonzero(refit),np.flatnonzero(va),fixed_epochs=epochs,
             micro_batch_size=micro_batch,log_path=output/"refit.json",
             sample_weight=None if half_life is None else recency_weights(base["G_season"],np.flatnonzero(refit),half_life),
-            fcs_share=fcs_share)
+            fcs_share=fcs_share,schedule=schedule)
         ck=dict(architecture="player_full_context_v1",variant=variant,pregame_only=True,
                 state_dict={k:v.detach().cpu() for k,v in model.pre.state_dict().items()},
                 mu=drefit["mu"],sd=drefit["sd"],vocab=base["vocab"],scalar_cols=base["scalar_cols"],
